@@ -198,6 +198,9 @@ format this tool does not verify.
 
 ### Checking who signed the pack
 
+Since v1.6.0. The same release added the `tenant_binding` check, the
+`NOTE:` lines, and the verdict wording shown below.
+
 A pack carries the public keys its signatures verify under. Checked against
 those keys alone, a PASS shows the signed records are unaltered. It does not
 show who signed them. To check the issuer, put the public keys you trust in a
