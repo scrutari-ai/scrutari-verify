@@ -16,7 +16,7 @@ use aws_lc_rs::signature::{
 };
 use scrutari_verify::canonical::anchor_payload_hash;
 use scrutari_verify::crypto::{hex_lower, merkle_root, sha256};
-use scrutari_verify::verify::{Report, verify};
+use scrutari_verify::verify::{Report, TrustedKeys, verify, verify_trusted};
 use serde_json::{Value, json};
 
 // ── Test signers (fixture generation only; the verifier never signs) ──
@@ -584,4 +584,199 @@ fn miscounted_manifest_trips_counts() {
         "wrong counts must fail"
     );
     assert!(!report.passed());
+}
+
+// ── Issuer: the keys must be ones the caller trusts ──────────────────
+
+/// The keys a pack declares, as a trusted-keys document. In the tests
+/// this stands in for keys the caller obtained somewhere other than the
+/// pack under test.
+fn keys_declared_by(records: &[Value]) -> TrustedKeys {
+    let document = json!({ "keys": records[1]["keys"] });
+    TrustedKeys::from_json(&document.to_string()).expect("trusted keys parse")
+}
+
+#[test]
+fn valid_pack_passes_when_its_keys_are_trusted() {
+    let recs = build_records();
+    let report = verify_trusted(&to_jsonl(&recs), &keys_declared_by(&recs));
+    assert!(
+        report.passed(),
+        "pack must pass under its issuer's keys; findings: {:?}",
+        report.findings
+    );
+    assert!(check(&report, "key_trust"));
+    assert!(report.issuer_checked());
+    assert!(
+        !report
+            .notes
+            .iter()
+            .any(|n| n.contains("Issuer not checked")),
+        "notes: {:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn pack_signed_with_other_keys_fails_key_trust() {
+    // Two packs, each consistent with itself, each under its own freshly
+    // generated keys. The second stands in for a pack someone else wrote.
+    let genuine = build_records();
+    let forged = build_records();
+    let forged_jsonl = to_jsonl(&forged);
+
+    assert!(
+        verify(&forged_jsonl).passed(),
+        "the forged pack is consistent with its own keys"
+    );
+    let report = verify_trusted(&forged_jsonl, &keys_declared_by(&genuine));
+    assert!(
+        !check(&report, "key_trust"),
+        "keys the caller does not trust must fail key_trust"
+    );
+    assert!(!report.passed());
+}
+
+#[test]
+fn trusted_key_id_with_a_different_public_key_fails_key_trust() {
+    // The forger copies the genuine key ids onto their own public keys.
+    let genuine = build_records();
+    let mut forged = build_records();
+    let ids: Vec<(String, String)> = (0..3)
+        .map(|i| {
+            (
+                forged[1]["keys"][i]["key_id"].as_str().unwrap().to_string(),
+                genuine[1]["keys"][i]["key_id"]
+                    .as_str()
+                    .unwrap()
+                    .to_string(),
+            )
+        })
+        .collect();
+    let mut text = to_jsonl(&forged);
+    for (forged_id, genuine_id) in &ids {
+        text = text.replace(forged_id, genuine_id);
+    }
+    forged = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+
+    let report = verify_trusted(&to_jsonl(&forged), &keys_declared_by(&genuine));
+    assert!(
+        !check(&report, "key_trust"),
+        "a matching key id over different key bytes must fail key_trust"
+    );
+    assert!(!report.passed());
+}
+
+#[test]
+fn an_empty_trusted_key_list_is_rejected() {
+    assert!(TrustedKeys::from_json(r#"{"keys":[]}"#).is_err());
+    assert!(TrustedKeys::from_json("not json").is_err());
+    assert!(TrustedKeys::from_json(r#"{"keys":[{"key_id":"k","public_key_hex":"zz"}]}"#).is_err());
+}
+
+// ── Tenant: the signed rows must name the header's tenant ────────────
+
+#[test]
+fn relabelled_tenant_trips_tenant_binding() {
+    let mut recs = build_records();
+    // Header and manifest are unsigned, so both can be rewritten to agree.
+    recs[0]["tenant_id"] = json!("other-tenant");
+    recs[9]["tenant_id"] = json!("other-tenant");
+    let report = verify(&to_jsonl(&recs));
+    assert!(
+        check(&report, "structure.identity"),
+        "header and manifest still agree with each other"
+    );
+    assert!(
+        !check(&report, "tenant_binding"),
+        "rows signed for acme must not pass as another tenant's"
+    );
+    assert!(!report.passed());
+}
+
+// ── Notes: the limits of a result are stated with it ─────────────────
+
+#[test]
+fn a_pass_without_trusted_keys_says_the_issuer_was_not_checked() {
+    let report = verify(&to_jsonl(&build_records()));
+    assert!(report.passed());
+    assert!(!report.issuer_checked());
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("Issuer not checked")),
+        "notes: {:?}",
+        report.notes
+    );
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("shared fleet chain")),
+        "notes: {:?}",
+        report.notes
+    );
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("Whole period not proven")),
+        "notes: {:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn an_omitted_fleet_row_is_not_detected_and_the_notes_say_so() {
+    // A known limit of format v2, pinned so it is never claimed away:
+    // fleet rows are proven one by one, and the manifest that counts
+    // them is not signed. Drop row id 2 and correct the counts.
+    let mut recs = build_records();
+    recs.remove(3);
+    recs[8]["counts"]["ai_audit"] = json!(4);
+    recs[8]["counts"]["ai_signed"] = json!(4);
+    let report = verify(&to_jsonl(&recs));
+    assert!(report.passed(), "findings: {:?}", report.findings);
+    assert!(
+        report.notes.iter().any(|n| n.contains("left out")),
+        "notes: {:?}",
+        report.notes
+    );
+}
+
+#[test]
+fn an_omitted_sovereign_row_trips_recompute() {
+    // Drop row id 6 from the tenant's own chain and correct the counts:
+    // the anchor root no longer recomputes.
+    let mut recs = build_records();
+    recs.remove(5);
+    recs[8]["counts"]["ai_audit"] = json!(4);
+    recs[8]["counts"]["ai_signed"] = json!(4);
+    let report = verify(&to_jsonl(&recs));
+    assert!(!check(&report, "sovereign_recompute"));
+    assert!(!report.passed());
+}
+
+#[test]
+fn admin_audit_records_are_noted_as_counted_not_verified() {
+    let mut recs = build_records();
+    recs.insert(
+        2,
+        json!({ "record": "audit", "id": 1, "event_type": "login" }),
+    );
+    recs[10]["counts"]["audit"] = json!(1);
+    let report = verify(&to_jsonl(&recs));
+    assert!(report.passed(), "findings: {:?}", report.findings);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|n| n.contains("1 admin audit record(s) are counted, not verified")),
+        "notes: {:?}",
+        report.notes
+    );
 }

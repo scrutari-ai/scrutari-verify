@@ -43,7 +43,7 @@ use crate::crypto::{hex_lower, sha256, verify_ed25519, verify_es256, verify_ml_d
 use serde::{Deserialize, Serialize};
 
 use crate::hexutil;
-use crate::verify::Report;
+use crate::verify::{ISSUER_NOT_CHECKED, Report, TrustedKeys, record_key_trust};
 
 /// Mirrors the worker's `CHAIN_ANCHOR_PAYLOAD_VERSION`.
 pub const CHAIN_ANCHOR_PAYLOAD_VERSION: u8 = 1;
@@ -201,9 +201,21 @@ pub fn is_chain_pack(jsonl: &str) -> bool {
     false
 }
 
-/// Verify a chain/v1 JSONL pack. Never panics — every error becomes a
-/// failed finding.
+/// Verify a chain/v1 JSONL pack against the public keys it declares.
+/// Never panics: every error becomes a failed finding. A PASS shows the
+/// chain is unaltered; it does not show who issued the pack (see
+/// [`verify_chain_trusted`]).
 pub fn verify_chain(jsonl: &str) -> Report {
+    verify_chain_with(jsonl, None)
+}
+
+/// Verify a chain/v1 JSONL pack and require every anchor key to be one
+/// of `trusted`, matched on key id and public key together.
+pub fn verify_chain_trusted(jsonl: &str, trusted: &TrustedKeys) -> Report {
+    verify_chain_with(jsonl, Some(trusted))
+}
+
+fn verify_chain_with(jsonl: &str, trusted: Option<&TrustedKeys>) -> Report {
     let mut report = Report::default();
 
     // ── Parse ────────────────────────────────────────────────────────
@@ -449,6 +461,18 @@ pub fn verify_chain(jsonl: &str) -> Report {
                 format!("anchor failures: {}", trunc(&bad))
             },
         );
+    }
+
+    // ── Key trust: every anchor key must be one the caller trusts.
+    // Runs only when trusted keys were supplied.
+    match trusted {
+        Some(trusted) => {
+            let used: Vec<&str> = anchors.iter().map(|a| a.signing_key_id.as_str()).collect();
+            record_key_trust(&mut report, trusted, used, |key_id| {
+                key_by_id.get(key_id).map(|k| k.public_key_hex.as_str())
+            });
+        }
+        None => report.note(ISSUER_NOT_CHECKED),
     }
 
     // ── Check 5: head binding + range tiling ─────────────────────────

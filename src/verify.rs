@@ -3,10 +3,20 @@
 //! Every check appends a [`Finding`]; the pack PASSES iff every finding is `ok`.
 //! All crypto goes through [`crate::crypto`] (the same primitives the signing
 //! side uses), so a PASS here is byte-for-byte the same math the signer did.
+//!
+//! # Who issued the pack
+//!
+//! A pack carries the public keys its signatures verify under. Checked
+//! against those keys alone, a PASS says the signed records are unaltered;
+//! it says nothing about who signed them, because anyone can write a pack
+//! and the keys to match. [`verify_trusted`] closes that gap: the caller
+//! supplies keys obtained somewhere other than the pack, and every key the
+//! pack verifies under must be one of them. [`verify`] runs without that
+//! check and says so in [`Report::notes`].
 
 use std::collections::HashMap;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::canonical::anchor_payload_hash;
 use crate::crypto::{
@@ -24,16 +34,35 @@ pub struct Finding {
     pub detail: String,
 }
 
+/// Name of the check that compares the pack's keys with the caller's
+/// trusted keys. Present only when trusted keys were supplied.
+pub const KEY_TRUST_CHECK: &str = "key_trust";
+
 /// The whole verification result.
 #[derive(Debug, Default)]
 pub struct Report {
     pub findings: Vec<Finding>,
+    /// Limits of this result that a reader must know before relying on
+    /// it: what was not checked, and what a pack cannot show. A note
+    /// never changes [`Report::passed`].
+    pub notes: Vec<String>,
 }
 
 impl Report {
     /// `true` iff every check passed.
     pub fn passed(&self) -> bool {
         !self.findings.is_empty() && self.findings.iter().all(|f| f.ok)
+    }
+
+    /// `true` when the pack's keys were compared with keys the caller
+    /// trusts. `false` means signatures were checked only against keys
+    /// the pack itself declares, which does not identify the issuer.
+    pub fn issuer_checked(&self) -> bool {
+        self.findings.iter().any(|f| f.check == KEY_TRUST_CHECK)
+    }
+
+    pub(crate) fn note(&mut self, text: impl Into<String>) {
+        self.notes.push(text.into());
     }
 
     pub(crate) fn ok(&mut self, check: &str, detail: impl Into<String>) {
@@ -61,8 +90,68 @@ impl Report {
     }
 }
 
-/// Verify a v2 JSONL pack. Never panics — every error becomes a failed finding.
+/// One public key the caller trusts, obtained somewhere other than the
+/// pack: from Scrutari's published keys, a contract, a dashboard, or the
+/// caller's own HSM for a customer-held key.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrustedKey {
+    pub key_id: String,
+    pub public_key_hex: String,
+}
+
+/// The keys the caller trusts. Reads the same shape as a pack's
+/// `signing_keys` record (`{"keys": [{"key_id": ..., "public_key_hex": ...}]}`);
+/// other fields are ignored.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TrustedKeys {
+    pub keys: Vec<TrustedKey>,
+}
+
+impl TrustedKeys {
+    /// Parse a trusted-keys document. An empty key list is an error: a
+    /// trust check against nothing would pass or fail for no reason.
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let parsed: Self = serde_json::from_str(text)
+            .map_err(|e| format!("trusted keys are not valid JSON: {e}"))?;
+        if parsed.keys.is_empty() {
+            return Err("trusted keys list is empty".to_string());
+        }
+        for key in &parsed.keys {
+            if hexutil::decode(&key.public_key_hex).is_err() {
+                return Err(format!(
+                    "trusted key {} public_key_hex is not valid hex",
+                    key.key_id
+                ));
+            }
+        }
+        Ok(parsed)
+    }
+
+    fn holds(&self, key_id: &str, public_key: &[u8]) -> bool {
+        self.keys.iter().any(|trusted| {
+            trusted.key_id == key_id
+                && hexutil::decode(&trusted.public_key_hex).is_ok_and(|bytes| bytes == public_key)
+        })
+    }
+}
+
+/// Verify a v2 JSONL pack against the public keys it declares. Never
+/// panics: every error becomes a failed finding. A PASS shows the signed
+/// records are unaltered; it does not show who issued the pack (see
+/// [`verify_trusted`]).
 pub fn verify(jsonl: &str) -> Report {
+    verify_with(jsonl, None)
+}
+
+/// Verify a v2 JSONL pack and require every key it verifies under to be
+/// one of `trusted`, matched on key id and public key together. A pack
+/// signed with keys the caller does not trust fails `key_trust`, however
+/// consistent it is with itself.
+pub fn verify_trusted(jsonl: &str, trusted: &TrustedKeys) -> Report {
+    verify_with(jsonl, Some(trusted))
+}
+
+fn verify_with(jsonl: &str, trusted: Option<&TrustedKeys>) -> Report {
     let mut report = Report::default();
 
     // ── Parse ────────────────────────────────────────────────────────
@@ -222,6 +311,33 @@ pub fn verify(jsonl: &str) -> Report {
         );
     }
 
+    // ── Tenant binding: the header names the tenant, but the header is
+    // not signed. Each row's payload is, and it names the tenant too. A
+    // pack relabelled for another tenant fails here.
+    if let Some(h) = &header {
+        let mut bad: Vec<String> = Vec::new();
+        for r in &ai {
+            match payload_tenant(&r.payload) {
+                Some(tenant) if tenant == h.tenant_id => {}
+                Some(tenant) => bad.push(format!("row {} names tenant {tenant}", r.id)),
+                None => bad.push(format!("row {} payload names no tenant", r.id)),
+            }
+        }
+        report.record(
+            "tenant_binding",
+            bad.is_empty(),
+            if bad.is_empty() {
+                format!(
+                    "all {} row payload(s) name tenant {}",
+                    ai.len(),
+                    h.tenant_id
+                )
+            } else {
+                format!("header says tenant {}, but {}", h.tenant_id, trunc(&bad))
+            },
+        );
+    }
+
     // ── Check 3: per-row signature (signed rows, Ed25519) ─────────────
     {
         let mut bad: Vec<String> = Vec::new();
@@ -272,6 +388,20 @@ pub fn verify(jsonl: &str) -> Report {
                 format!("anchor failures: {}", trunc(&bad))
             },
         );
+    }
+
+    // ── Key trust: every key a signature was checked under must be one
+    // the caller trusts. Runs only when trusted keys were supplied.
+    if let Some(trusted) = trusted {
+        let used: Vec<&str> = ai
+            .iter()
+            .filter(|r| r.signed)
+            .filter_map(|r| r.signing_key_id.as_deref())
+            .chain(anchors.iter().map(|a| a.signing_key_id.as_str()))
+            .collect();
+        record_key_trust(&mut report, trusted, used, |key_id| {
+            key_by_id.get(key_id).map(|k| k.public_key_hex.as_str())
+        });
     }
 
     // Group rows by covering anchor for the Merkle checks.
@@ -351,7 +481,72 @@ pub fn verify(jsonl: &str) -> Report {
         );
     }
 
+    // ── Limits of this result ─────────────────────────────────────────
+    if trusted.is_none() {
+        report.note(ISSUER_NOT_CHECKED);
+    }
+    report.note(
+        "Whole period not proven: the closing manifest is not signed, so this result covers the records in the file. It cannot show that records from the start or end of the period were left out.",
+    );
+    if audit_count > 0 {
+        report.note(format!(
+            "{audit_count} admin audit record(s) are counted, not verified: format v2 does not sign them."
+        ));
+    }
+    if ai.iter().any(|r| r.covered_by.chain == "fleet") {
+        report.note(
+            "Rows on the shared fleet chain are each proven included. A pack cannot show whether other rows under the same anchors were left out.",
+        );
+    }
+
     report
+}
+
+/// Record the `key_trust` finding: every key id in `used` must be
+/// declared in the pack (`declared` returns its public key as hex) and
+/// match a trusted key on id and key bytes together. A pack with no
+/// signatures at all fails, since nothing in it can be tied to an issuer.
+pub(crate) fn record_key_trust<'a>(
+    report: &mut Report,
+    trusted: &TrustedKeys,
+    mut used: Vec<&str>,
+    declared: impl Fn(&str) -> Option<&'a str>,
+) {
+    used.sort_unstable();
+    used.dedup();
+    let mut bad: Vec<String> = Vec::new();
+    for key_id in &used {
+        match declared(key_id).map(hexutil::decode) {
+            Some(Ok(public_key)) if trusted.holds(key_id, &public_key) => {}
+            Some(Ok(_)) => bad.push(format!("key {key_id} is not a trusted key")),
+            Some(Err(_)) => bad.push(format!("key {key_id} public_key_hex is not valid hex")),
+            None => bad.push(format!("key {key_id} is not declared in the pack")),
+        }
+    }
+    report.record(
+        KEY_TRUST_CHECK,
+        bad.is_empty() && !used.is_empty(),
+        if used.is_empty() {
+            "the pack has no signatures to check against trusted keys".to_string()
+        } else if bad.is_empty() {
+            format!("{} signing key(s) match trusted keys", used.len())
+        } else {
+            trunc(&bad)
+        },
+    );
+}
+
+/// The note attached when signatures were checked only under keys the
+/// pack itself declares.
+pub(crate) const ISSUER_NOT_CHECKED: &str = "Issuer not checked: signatures were verified under the public keys inside the pack. Supply trusted keys to confirm who signed it.";
+
+/// The `tenant_id` a row's signed payload names, if the payload is a
+/// JSON object carrying one.
+fn payload_tenant(payload: &str) -> Option<String> {
+    match serde_json::from_str::<serde_json::Value>(payload) {
+        Ok(value) => value.get("tenant_id")?.as_str().map(str::to_string),
+        Err(_) => None,
+    }
 }
 
 // ── Per-item check helpers ───────────────────────────────────────────

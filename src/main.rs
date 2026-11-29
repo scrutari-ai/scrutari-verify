@@ -3,8 +3,14 @@
 //! ```text
 //! scrutari-verify --pack export.jsonl        # human report, exit 0 = PASS
 //! scrutari-verify --pack export.jsonl --json # machine-readable report
+//! scrutari-verify --pack export.jsonl --trusted-keys keys.json
 //! cat export.jsonl | scrutari-verify         # reads stdin when --pack omitted
 //! ```
+//!
+//! Without `--trusted-keys`, signatures are checked under the public keys
+//! inside the pack: a PASS shows the signed records are unaltered, not who
+//! signed them. With it, every key the pack verifies under must be one of
+//! the keys in that file, or the `key_trust` check fails.
 //!
 //! Exit codes: 0 = PASS, 1 = verification FAILED, 2 = could not read /
 //! serialize, or the file is a format this tool does not verify (a format
@@ -25,11 +31,11 @@ use clap::Parser;
 use serde::Serialize;
 
 use scrutari_verify::bundle::verify_bundle;
-use scrutari_verify::chain::{is_chain_pack, verify_chain};
+use scrutari_verify::chain::{is_chain_pack, verify_chain, verify_chain_trusted};
 use scrutari_verify::legacy_export::{
     LEGACY_EXPORT_NOTICE, LEGACY_EXPORT_PROFILE, is_legacy_export,
 };
-use scrutari_verify::verify::{Finding, Report, verify};
+use scrutari_verify::verify::{Finding, Report, TrustedKeys, verify, verify_trusted};
 
 #[derive(Parser)]
 #[command(
@@ -45,6 +51,11 @@ struct Cli {
     bundle: Option<PathBuf>,
     #[arg(long, requires = "bundle")]
     report_key: Option<PathBuf>,
+    /// JSON file of public keys you trust, obtained somewhere other than
+    /// the pack: {"keys":[{"key_id":"...","public_key_hex":"..."}]}.
+    /// Every key the pack verifies under must be one of them.
+    #[arg(long, conflicts_with = "bundle")]
+    trusted_keys: Option<PathBuf>,
     /// Emit a machine-readable JSON report instead of human-readable text.
     #[arg(long)]
     json: bool,
@@ -53,7 +64,11 @@ struct Cli {
 #[derive(Serialize)]
 struct JsonReport<'a> {
     passed: bool,
+    /// Whether the signing keys were compared with keys the caller
+    /// trusts. `false` means a pass shows unaltered records only.
+    issuer_checked: bool,
     findings: &'a [Finding],
+    notes: &'a [String],
 }
 
 /// `--json` output for a file this tool does not verify. `passed` is
@@ -82,6 +97,23 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
+    let trusted: Option<TrustedKeys> = match &cli.trusted_keys {
+        None => None,
+        Some(path) => {
+            let parsed = std::fs::read_to_string(path)
+                .map_err(|e| e.to_string())
+                .and_then(|text| TrustedKeys::from_json(&text));
+            match parsed {
+                Ok(keys) => Some(keys),
+                Err(why) => {
+                    eprintln!("scrutari-verify: cannot read trusted keys: {why}");
+                    return ExitCode::from(2);
+                }
+            }
+        }
+    };
+
+    let is_bundle = cli.bundle.is_some();
     let (report, profile): (Report, &str) = if let Some(bundle) = &cli.bundle {
         let bytes = match std::fs::read(bundle) {
             Ok(bytes) => bytes,
@@ -114,19 +146,32 @@ fn main() -> ExitCode {
             }
         };
         if is_chain_pack(&input) {
-            (verify_chain(&input), "chain/v1")
+            let report = match &trusted {
+                Some(keys) => verify_chain_trusted(&input, keys),
+                None => verify_chain(&input),
+            };
+            (report, "chain/v1")
         } else if is_legacy_export(&input) {
             return report_legacy_export(cli.json);
         } else {
-            (verify(&input), "merkle/v2")
+            let report = match &trusted {
+                Some(keys) => verify_trusted(&input, keys),
+                None => verify(&input),
+            };
+            (report, "merkle/v2")
         }
     };
     let passed = report.passed();
+    // A bundle is always checked against the report key the caller
+    // passed, so its issuer is checked by construction.
+    let issuer_checked = is_bundle || report.issuer_checked();
 
     if cli.json {
         let view = JsonReport {
             passed,
+            issuer_checked,
             findings: &report.findings,
+            notes: &report.notes,
         };
         match serde_json::to_string_pretty(&view) {
             Ok(text) => println!("{text}"),
@@ -136,7 +181,7 @@ fn main() -> ExitCode {
             }
         }
     } else {
-        print_human(&report, passed, profile);
+        print_human(&report, passed, profile, issuer_checked);
     }
 
     if passed {
@@ -216,18 +261,38 @@ fn use_color() -> bool {
     std::io::stdout().is_terminal()
 }
 
-fn print_human(report: &Report, passed: bool, profile: &str) {
+/// What a PASS means, in one clause. The two cases must never read the
+/// same: without trusted keys a pass says nothing about who signed.
+fn pass_meaning(profile: &str, issuer_checked: bool) -> &'static str {
+    if profile == "scrutari-cbom-report/v1" {
+        "the bundle is unaltered and was signed by the report key you supplied"
+    } else if issuer_checked {
+        "the signed records are unaltered and were signed by keys you trust"
+    } else {
+        "the signed records are unaltered under the keys inside this pack; issuer not checked"
+    }
+}
+
+fn print_human(report: &Report, passed: bool, profile: &str, issuer_checked: bool) {
     let total = report.findings.len();
     let ok = report.findings.iter().filter(|f| f.ok).count();
+    let meaning = pass_meaning(profile, issuer_checked);
     if use_color() {
-        print_pretty(report, passed, profile, ok, total);
+        print_pretty(report, passed, meaning, profile, ok, total);
     } else {
-        print_plain(report, passed, profile, ok, total);
+        print_plain(report, passed, meaning, profile, ok, total);
     }
 }
 
 /// Colorized report for interactive terminals.
-fn print_pretty(report: &Report, passed: bool, profile: &str, ok: usize, total: usize) {
+fn print_pretty(
+    report: &Report,
+    passed: bool,
+    meaning: &str,
+    profile: &str,
+    ok: usize,
+    total: usize,
+) {
     let label = if profile == "scrutari-cbom-report/v1" {
         "offline verification of a Scrutari report bundle"
     } else {
@@ -251,9 +316,7 @@ fn print_pretty(report: &Report, passed: bool, profile: &str, ok: usize, total: 
     }
     println!();
     if passed {
-        println!(
-            " {BADGE_PASS} PASS {RESET} {GREEN}{ok}/{total} checks passed.{RESET} The pack is complete, untampered, and correctly signed."
-        );
+        println!(" {BADGE_PASS} PASS {RESET} {GREEN}{ok}/{total} checks passed:{RESET} {meaning}.");
     } else if total == 0 {
         println!(
             " {BADGE_FAIL} FAIL {RESET} {RED}{BOLD}No checks ran; the input is not a readable pack.{RESET}"
@@ -264,11 +327,21 @@ fn print_pretty(report: &Report, passed: bool, profile: &str, ok: usize, total: 
             failed = total - ok
         );
     }
+    for note in &report.notes {
+        println!(" {DIM}note: {note}{RESET}");
+    }
 }
 
 /// Plain report for pipes, CI, `NO_COLOR`, and dumb terminals. Keeps the
 /// original greppable shape: `[PASS]`/`[FAIL]` per check, `RESULT:` verdict.
-fn print_plain(report: &Report, passed: bool, profile: &str, ok: usize, total: usize) {
+fn print_plain(
+    report: &Report,
+    passed: bool,
+    meaning: &str,
+    profile: &str,
+    ok: usize,
+    total: usize,
+) {
     let label = if profile == "scrutari-cbom-report/v1" {
         "Scrutari report bundle verification"
     } else {
@@ -282,9 +355,7 @@ fn print_plain(report: &Report, passed: bool, profile: &str, ok: usize, total: u
     }
     println!("----------------------------------------------------");
     if passed {
-        println!(
-            "RESULT: PASS ({ok}/{total} checks passed; pack is complete, untampered, and correctly signed)"
-        );
+        println!("RESULT: PASS ({ok}/{total} checks passed; {meaning})");
     } else if total == 0 {
         println!("RESULT: FAIL (no checks ran; the input is not a readable pack)");
     } else {
@@ -292,5 +363,8 @@ fn print_plain(report: &Report, passed: bool, profile: &str, ok: usize, total: u
             "RESULT: FAIL ({failed} of {total} checks failed, see above)",
             failed = total - ok
         );
+    }
+    for note in &report.notes {
+        println!("NOTE: {note}");
     }
 }

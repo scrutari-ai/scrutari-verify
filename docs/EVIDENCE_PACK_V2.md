@@ -11,8 +11,10 @@ An evidence pack is one JSONL file: one JSON object per line, each carrying a
 trail, carrying everything needed to verify it offline: the rows, the signed
 Merkle anchors that cover them, the public keys, and a terminal manifest with
 counts. An air-gapped machine running `scrutari-verify` can establish that the
-pack is complete, untampered, included under signed anchors, and signed by the
-declared keys, without contacting Scrutari.
+rows in the pack are unaltered, included under signed anchors, and signed by
+the declared keys, without contacting Scrutari. Confirming who issued the pack
+takes one more input: the issuer's public keys, obtained somewhere other than
+the pack (see Keys).
 
 A verifier that predates a record kind ignores it and still verifies what it
 understands; unknown record kinds are tolerated by design, so packs are
@@ -89,10 +91,12 @@ states who controls the key:
 - `customer` — a key in the customer's own HSM. Scrutari cannot forge anchors
   signed by a customer-origin key.
 
-The keys travel in the pack so verification is self-contained. To rule out a
-wholesale forgery of pack plus keys, compare the key fingerprints the verifier
-prints against fingerprints obtained out of band (dashboard, contract, or your
-own HSM).
+The keys travel in the pack so the signature checks are self-contained. They
+do not identify the issuer: anyone can write a pack and the keys to match. To
+rule out a forged pack, give the verifier the issuer's public keys from a
+source other than the pack (`scrutari-verify --trusted-keys keys.json`). Every
+key the pack verifies under must then match one of them on key id and public
+key, or the `key_trust` check fails.
 
 ## Manifest and genesis handoff
 
@@ -108,9 +112,10 @@ double-coverage between the fleet window and the sovereign window.
 
 ## What the verifier establishes
 
-In order: structure and completeness against the manifest; per-row integrity
-(`payload_hash == SHA-256(payload)` recomputed from canonical bytes); per-row
-Ed25519 signatures; anchor signatures under keys the manifest lists; full
+In order: structure and counts against the manifest; per-row integrity
+(`payload_hash == SHA-256(payload)` recomputed from canonical bytes); tenant
+binding (the `tenant_id` inside every signed row payload equals the header's);
+per-row Ed25519 signatures; anchor signatures under keys the manifest lists; full
 Merkle recomputation of each sovereign chain; inclusion-proof verification for
 fleet rows; per-chain prev-link continuity; the genesis-handoff seam; and
 coverage — every row references an anchor present in the pack.
@@ -118,7 +123,12 @@ coverage — every row references an anchor present in the pack.
 ## What a PASS does not prove
 
 A PASS proves integrity, inclusion, and signature validity of the exported
-pack against the declared keys. It does not prove that every event was logged
+pack against the declared keys. Without trusted keys it does not prove who
+issued the pack. It does not prove the pack holds every record of the period:
+the `header` and `manifest` are not signed, and rows on the fleet chain are
+proven one by one, so records left out of a pack are not detected (a row
+removed from a sovereign chain is, because its anchor root no longer
+recomputes). It does not prove that every event was logged
 in the first place: anchoring makes after-the-fact deletion or alteration of
 logged rows detectable; it cannot conjure rows that were never written. Admin
 `audit` rows are counted but not cryptographically verified in v2. An

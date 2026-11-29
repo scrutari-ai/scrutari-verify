@@ -3,9 +3,11 @@
 Offline verifier for Scrutari audit-export packs (format v2).
 
 Scrutari customers can export their AI audit trail as a signed, Merkle-anchored
-evidence pack (a single `.jsonl` file). This tool proves, on an air-gapped
-machine with no network and no Scrutari services, that the pack is complete,
-untampered, included under signed anchors, and signed by the declared keys.
+evidence pack (a single `.jsonl` file). This tool checks, on an air-gapped
+machine with no network and no Scrutari services, that the rows in the pack
+are unaltered, included under signed anchors, and signed by the declared
+keys. Given the issuer's public keys from a source other than the pack, it
+also checks who signed it.
 
 The verifier is open source so you can read every check it performs, build it
 yourself, and run it without trusting Scrutari's binaries or infrastructure.
@@ -37,19 +39,30 @@ attestations, or PCI DSS compliance.
 
 Given only an export pack, `scrutari-verify` establishes:
 
-1. **Completeness of the pack.** The pack is not truncated: the terminal
-   manifest is present and its record counts match what the pack contains.
+1. **The file was not cut short.** The terminal manifest is present and its
+   record counts match what the pack contains. The manifest is not signed, so
+   this catches an interrupted download or a truncated file, not deliberate
+   removal (see "What a PASS does not prove").
 2. **Integrity.** No exported row was altered: every row's `payload_hash`
    equals `SHA-256(payload)` recomputed from the row's canonical bytes.
-3. **Inclusion.** Every row sits under a signed anchor: by full Merkle root
+3. **Tenant binding.** Every row's signed payload names the same tenant as
+   the pack header, so rows signed for one tenant cannot be relabelled as
+   another's.
+4. **Inclusion.** Every row sits under a signed anchor: by full Merkle root
    recomputation on the tenant's own (sovereign) chain, or by a Merkle
    inclusion proof against the shared fleet chain.
-4. **Signature validity.** Each signed row and each anchor verifies under the
+5. **Signature validity.** Each signed row and each anchor verifies under the
    public key the pack declares, with an explicit `key_origin` (`fleet`,
    `customer`, or `managed`) telling you who controls that key.
-5. **Continuity.** Within each chain, anchors link back to their predecessor
+6. **Continuity.** Within each chain, anchors link back to their predecessor
    (`prev_anchor_id` and `prev_root`), and the genesis-handoff seam between the
    fleet window and the sovereign window has no gap and no double-coverage.
+
+With `--trusted-keys` it also establishes:
+
+7. **Issuer.** Every key a row or anchor verifies under matches, on key id
+   and public key together, a key you obtained somewhere other than the pack.
+   Without this option the verdict line says `issuer not checked`.
 
 ## What a PASS does not prove
 
@@ -61,12 +74,17 @@ Be precise about the trust boundary:
   first place. If an event was never written to the audit trail, no export can
   surface it. Anchoring makes after-the-fact deletion and alteration of logged
   rows detectable; it cannot conjure rows that were never logged.
-* The public keys come from the pack itself. To rule out a wholesale forgery
-  of pack plus keys, compare the key fingerprints in the report against the
-  fingerprints you obtained out of band (from your dashboard, your contract
-  documentation, or your own HSM, for customer-held keys). For a
-  `customer`-origin key, the signing key is in your HSM and Scrutari could not
-  have forged those anchors at all.
+* The public keys come from the pack itself. Anyone can write a pack and the
+  keys to match, and without `--trusted-keys` such a pack passes. To rule that
+  out, pass the issuer's public keys from a source other than the pack (see
+  "Checking who signed the pack"). For a `customer`-origin key, the signing
+  key is in your HSM and Scrutari could not have forged those anchors at all.
+* It does not prove the pack holds every record of the period. The header
+  and manifest are not signed, and rows on the shared fleet chain are each
+  proven included one by one. A pack with fleet rows left out, or with the
+  records at the start or end of the period left out, still passes. A row
+  removed from a sovereign chain is detected, because the anchor root no
+  longer recomputes.
 * Verification covers the AI audit rows and anchors. Admin audit records in
   the pack are counted but not cryptographically verified in format v2.
 * An ML-DSA-87 anchor passing proves exactly what an Ed25519 or ES256 anchor
@@ -162,7 +180,7 @@ scrutari-verify --pack demo-evidence-pack.jsonl
 ```
 
 Expected: every check passes and the run ends with a green PASS
-verdict (`RESULT: PASS (14/14 checks passed; ...)` when piped).
+verdict (`RESULT: PASS (15/15 checks passed; ...)` when piped).
 Then flip one byte anywhere in the file and run it again.
 
 ## Usage
@@ -171,11 +189,48 @@ Then flip one byte anywhere in the file and run it again.
 scrutari-verify --pack export.jsonl          # human-readable report
 scrutari-verify --pack export.jsonl --json   # machine-readable report
 cat export.jsonl | scrutari-verify           # reads stdin when --pack omitted
+scrutari-verify --pack export.jsonl --trusted-keys keys.json
 ```
 
 Exit codes: `0` means PASS, `1` means verification failed, `2` means the pack
 could not be read, the report could not be serialized, or the file is a
 format this tool does not verify.
+
+### Checking who signed the pack
+
+A pack carries the public keys its signatures verify under. Checked against
+those keys alone, a PASS shows the signed records are unaltered. It does not
+show who signed them. To check the issuer, put the public keys you trust in a
+JSON file and pass it with `--trusted-keys`:
+
+```json
+{ "keys": [
+  { "key_id": "0123456789abcdef", "public_key_hex": "..." },
+  { "key_id": "fedcba9876543210", "public_key_hex": "04..." }
+] }
+```
+
+The file has the same shape as a pack's `signing_keys` record; other fields
+are ignored. Get the keys from a source other than the pack you are checking:
+the issuer, your contract documentation, or your own HSM for customer-held
+keys. Keys copied out of the pack under test prove nothing.
+
+With this option the report gains a `key_trust` check. Every key a row or
+anchor verifies under must match a trusted key on key id and public key
+together. If one does not, the check fails and the exit code is `1`. The
+option applies to Merkle v2 packs and chain/v1 packs. A file that cannot be
+read, or that lists no keys, is an error (exit `2`), never an unchecked pass.
+
+The verdict line always says which case you are in:
+
+```
+RESULT: PASS (16/16 checks passed; the signed records are unaltered and were signed by keys you trust)
+RESULT: PASS (15/15 checks passed; the signed records are unaltered under the keys inside this pack; issuer not checked)
+```
+
+`NOTE:` lines under the verdict state the limits of the result. With `--json`
+the same information is in `issuer_checked` (boolean) and `notes` (strings),
+next to `passed` and `findings`.
 
 ### Format v1 audit exports
 
@@ -206,6 +261,7 @@ Scrutari audit-export verification (profile: merkle/v2)
 [PASS] structure.identity           header tenant demo-clinic / manifest tenant demo-clinic (v2)
 [PASS] signing_keys                 3 key(s) well-formed
 [PASS] row_integrity                5 row(s) hash-match their payload
+[PASS] tenant_binding               all 5 row payload(s) name tenant demo-clinic
 [PASS] row_signature                5 signed row(s) verified
 [PASS] anchor_signature             2 anchor signature(s) verified
 [PASS] sovereign_recompute          1 sovereign anchor root(s) recomputed
@@ -214,7 +270,10 @@ Scrutari audit-export verification (profile: merkle/v2)
 [PASS] genesis_seam                 seam clean at cursor 5
 [PASS] coverage                     all 5 row(s) covered by a present anchor
 ----------------------------------------------------
-RESULT: PASS (14/14 checks passed; pack is complete, untampered, and correctly signed)
+RESULT: PASS (15/15 checks passed; the signed records are unaltered under the keys inside this pack; issuer not checked)
+NOTE: Issuer not checked: signatures were verified under the public keys inside the pack. Supply trusted keys to confirm who signed it.
+NOTE: Whole period not proven: the closing manifest is not signed, so this result covers the records in the file. It cannot show that records from the start or end of the period were left out.
+NOTE: Rows on the shared fleet chain are each proven included. A pack cannot show whether other rows under the same anchors were left out.
 ```
 
 On any failed check the matching line reads `[FAIL]` (a red `✗` in a
@@ -323,7 +382,12 @@ Covered (a tampered pack fails verification):
 
 * Altering any exported row's payload, even by one byte.
 * Forging a row or anchor signature without the private key.
-* Deleting, inserting, or reordering rows under an anchored batch.
+* Deleting, inserting, or reordering rows under a sovereign anchor (the
+  root no longer recomputes), and inserting a row under a fleet anchor
+  without a valid inclusion proof.
+* Relabelling a pack as another tenant's (the signed rows name their tenant).
+* With `--trusted-keys`: a pack signed by anyone other than the holders of
+  the keys you supplied.
 * Substituting a different Merkle root or a corrupted inclusion path.
 * Truncating the pack or splicing anchors across the chain (broken
   prev-links, broken handoff seam, miscounted manifest).
@@ -331,8 +395,11 @@ Covered (a tampered pack fails verification):
 Not covered:
 
 * Events that were never logged (see "What a PASS does not prove").
-* A forged pack verified against forged keys, if you never compare the key
-  fingerprints out of band. Do the comparison; it takes a minute.
+* A forged pack verified against its own forged keys, when you run without
+  `--trusted-keys`. Supply the issuer's keys.
+* Records left out of a pack: fleet rows omitted one by one, or the records
+  at the start or end of the period. The header and manifest are not signed,
+  so nothing in a pack fixes how many records the period held.
 * Compromise of the signing keys themselves before the rows were signed. For
   `customer`-origin keys that risk sits in your HSM, not with Scrutari.
 * The semantic truth of payload contents. The verifier proves the bytes are
