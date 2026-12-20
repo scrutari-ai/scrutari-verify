@@ -77,7 +77,13 @@ pub fn verify_bundle(bytes: &[u8], trusted_public_key_hex: &str) -> Report {
                 return report;
             }
         };
-        let name = entry.name().to_owned();
+        let name = match entry.name() {
+            Ok(name) => name.into_owned(),
+            Err(error) => {
+                report.fail("bundle.zip", error.to_string());
+                return report;
+            }
+        };
         if !matches!(name.as_str(), "cbom.json" | "report.pdf" | "manifest.json")
             || files.contains_key(&name)
         {

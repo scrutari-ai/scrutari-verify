@@ -11,7 +11,7 @@ use scrutari_verify::bundle::{
     BundleManifest, PROFILE, canonical_manifest_hash, key_id_for_public_key,
 };
 use scrutari_verify::crypto::{hex_lower, sha256};
-use zip::write::FileOptions;
+use zip::write::SimpleFileOptions;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -19,7 +19,8 @@ fn make_zip(manifest: &[u8], pdf: &[u8]) -> Result<Vec<u8>> {
     let mut cursor = Cursor::new(Vec::new());
     {
         let mut writer = zip::ZipWriter::new(&mut cursor);
-        let options = FileOptions::default().compression_method(zip::CompressionMethod::Stored);
+        let options =
+            SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored);
         for (name, data) in [
             ("cbom.json", b"{\"bomFormat\":\"CycloneDX\"}".as_slice()),
             ("report.pdf", pdf),

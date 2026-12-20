@@ -30,6 +30,13 @@ cargo run -- --pack vectors/valid.jsonl
 for f in vectors/fail-*.jsonl; do cargo run -- --pack "$f" --json; done
 ```
 
+## ML-DSA-87 known answer
+
+`ml-dsa-87-signed-by-fips204-0.4.6.json` holds one message, public key and
+signature made with fips204 0.4.6, the version the verifier used through
+1.6.0. `tests/ml_dsa_known_answer.rs` checks that the current build still
+accepts it and refuses a changed message. It is never regenerated.
+
 ## Regenerating
 
 ```

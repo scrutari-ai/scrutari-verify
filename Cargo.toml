@@ -1,6 +1,6 @@
 [package]
 name = "scrutari-verify"
-version = "1.6.0"
+version = "1.6.1"
 edition = "2024"
 rust-version = "1.93.0"
 license = "Apache-2.0"
@@ -25,14 +25,14 @@ path = "src/main.rs"
 # aws-lc-rs, the same backend the Scrutari gateway signs with. The backend
 # variant is selected by the [features] block below; the default `std-crypto`
 # feature enables the standard aws-lc-sys build.
-aws-lc-rs = { version = "1.17.0", default-features = false, optional = true }
+aws-lc-rs = { version = "1.20.0", default-features = false, optional = true }
 # ML-DSA-87 (FIPS 204) anchor-signature verification, for packs exported
-# under Scrutari's CNSA 2.0 posture. Pure Rust; pinned to the same version
-# the gateway signs with so a PASS is byte-for-byte the signer's math.
-fips204 = "0.4.6"
-serde = { version = "1.0.228", features = ["derive"] }
-serde_json = "1.0.150"
-clap = { version = "4.6.1", features = ["derive"] }
+# under Scrutari's CNSA 2.0 posture. Pure Rust. A signature made with the
+# 0.4 line still verifies: tests/ml_dsa_known_answer.rs holds one.
+fips204 = "0.5.1"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+clap = { version = "4.6.10", features = ["derive"] }
 
 # ── Pure-Rust backend for the wasm build (and equivalence tests) ──
 # aws-lc-rs does not target wasm32-unknown-unknown, so the browser
@@ -49,7 +49,7 @@ wasm-bindgen = { version = "0.2.106", optional = true }
 getrandom = { version = "0.2.17", features = ["js"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-zip = { version = "0.6.6", default-features = false }
+zip = { version = "9.10.0", default-features = false }
 
 # aws-lc-rs's non-FIPS (`aws-lc-sys`) and FIPS-validated (`fips`) builds are
 # mutually exclusive at compile time, so the choice is expressed as features:
@@ -73,6 +73,10 @@ tempfile = "3"
 # native backends.
 [[example]]
 name = "make_demo_pack"
+required-features = ["std-crypto"]
+
+[[example]]
+name = "make_test_vectors"
 required-features = ["std-crypto"]
 
 [profile.release]
